@@ -1,0 +1,483 @@
+//! Fixed-step, deterministic simulation of one running line of a double-line
+//! section worked by automatic block signalling with four-aspect colour-light
+//! signals.
+//!
+//! Signal `k` stands at the start of block section `k`. A train may enter a
+//! block only when it is clear, and every train stays on a braking curve that
+//! stops it [`STOP_MARGIN_M`] short of the first red signal ahead. The section
+//! beyond the far end is assumed clear.
+
+use std::collections::BTreeSet;
+
+use rcc_core::aspect::Aspect;
+use rcc_core::braking::max_safe_speed;
+use rcc_core::checksum::Fnv1a;
+use rcc_core::rng::SplitMix64;
+use rcc_core::train::TrainClass;
+use rcc_core::units::{kmh_to_ms, ms_to_kmh};
+use serde::Serialize;
+
+/// Trains stop this far short of a red signal.
+pub const STOP_MARGIN_M: f64 = 10.0;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Station {
+    /// Short station code, as on a station board.
+    pub code: String,
+    pub name: String,
+    pub position_m: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionConfig {
+    pub length_m: f64,
+    pub block_length_m: f64,
+    pub stations: Vec<Station>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RunConfig {
+    /// Time step, seconds.
+    pub dt_s: f64,
+    /// Record a replay frame every this many steps.
+    pub trace_every_steps: u64,
+    /// Stop the run here even if trains are still out.
+    pub max_time_s: f64,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        RunConfig {
+            dt_s: 0.5,
+            trace_every_steps: 20,
+            max_time_s: 24.0 * 3600.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrainSpec {
+    pub number: u32,
+    pub class: TrainClass,
+    /// Booked departure from the start of the section, seconds after t = 0.
+    pub depart_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrainPosition {
+    pub number: u32,
+    pub front_m: f64,
+    pub rear_m: f64,
+    pub speed_kmh: f64,
+}
+
+/// One replay frame: where every train is and what every signal shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct Frame {
+    pub time_s: f64,
+    pub trains: Vec<TrainPosition>,
+    pub aspects: Vec<Aspect>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrainSummary {
+    pub number: u32,
+    pub class: TrainClass,
+    pub depart_s: f64,
+    pub entered_s: Option<f64>,
+    pub arrived_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunReport {
+    pub section: SectionConfig,
+    pub signals_m: Vec<f64>,
+    pub dt_s: f64,
+    pub end_time_s: f64,
+    pub trains: Vec<TrainSummary>,
+    pub frames: Vec<Frame>,
+    /// FNV-1a over every train's position and speed at every step.
+    pub checksum: String,
+    /// Signals passed at danger. Must be zero.
+    pub spads: u32,
+    /// Most trains seen in one block section at once. Must be at most one.
+    pub max_block_occupancy: u32,
+}
+
+#[derive(Debug, Clone)]
+struct TrainState {
+    spec: TrainSpec,
+    front_m: f64,
+    speed: f64,
+    entered_s: Option<f64>,
+    arrived_s: Option<f64>,
+}
+
+impl TrainState {
+    fn is_active(&self) -> bool {
+        self.entered_s.is_some() && self.arrived_s.is_none()
+    }
+
+    fn length(&self) -> f64 {
+        self.spec.class.performance().length_m
+    }
+}
+
+pub struct Simulation {
+    section: SectionConfig,
+    config: RunConfig,
+    trains: Vec<TrainState>,
+    n_blocks: usize,
+    step: u64,
+    next_frame_step: u64,
+    hash: Fnv1a,
+    frames: Vec<Frame>,
+    spads: u32,
+    max_block_occupancy: u32,
+}
+
+impl Simulation {
+    pub fn new(section: SectionConfig, config: RunConfig, mut timetable: Vec<TrainSpec>) -> Self {
+        assert!(section.block_length_m > 0.0, "block length must be positive");
+        assert!(section.length_m >= section.block_length_m, "section too short");
+        assert!(config.dt_s > 0.0 && config.trace_every_steps > 0);
+        timetable.sort_by(|a, b| {
+            a.depart_s
+                .total_cmp(&b.depart_s)
+                .then(a.number.cmp(&b.number))
+        });
+        let n_blocks = (section.length_m / section.block_length_m).ceil() as usize;
+        let trains = timetable
+            .into_iter()
+            .map(|spec| TrainState {
+                spec,
+                front_m: 0.0,
+                speed: 0.0,
+                entered_s: None,
+                arrived_s: None,
+            })
+            .collect();
+        Simulation {
+            section,
+            config,
+            trains,
+            n_blocks,
+            step: 0,
+            next_frame_step: 0,
+            hash: Fnv1a::new(),
+            frames: Vec::new(),
+            spads: 0,
+            max_block_occupancy: 0,
+        }
+    }
+
+    /// Simulated time, seconds. Derived from an integer step count so it never drifts.
+    pub fn time_s(&self) -> f64 {
+        self.step as f64 * self.config.dt_s
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.trains.iter().all(|t| t.arrived_s.is_some())
+    }
+
+    fn block_of(&self, x: f64) -> usize {
+        let b = (x / self.section.block_length_m).floor();
+        if b <= 0.0 {
+            0
+        } else {
+            (b as usize).min(self.n_blocks - 1)
+        }
+    }
+
+    /// Number of trains in each block section.
+    fn occupancy(&self) -> Vec<u32> {
+        let mut counts = vec![0u32; self.n_blocks];
+        for t in self.trains.iter().filter(|t| t.is_active()) {
+            let rear = t.front_m - t.length();
+            if rear >= self.section.length_m {
+                continue;
+            }
+            let lo = self.block_of(rear.max(0.0));
+            let hi = self.block_of(t.front_m.min(self.section.length_m));
+            for c in &mut counts[lo..=hi] {
+                *c += 1;
+            }
+        }
+        counts
+    }
+
+    /// Aspect of every signal for the given occupancy.
+    fn aspects(&self, occ: &[u32]) -> Vec<Aspect> {
+        (0..self.n_blocks)
+            .map(|k| {
+                let clear = occ[k..].iter().take_while(|&&c| c == 0).count();
+                if k + clear == self.n_blocks {
+                    Aspect::Green
+                } else {
+                    Aspect::from_clear_blocks(clear)
+                }
+            })
+            .collect()
+    }
+
+    /// Where a train with its front at `front` must stop: just short of the
+    /// signal protecting the first occupied block ahead, if there is one.
+    fn limit_of_authority(&self, front: f64, occ: &[u32]) -> Option<f64> {
+        let first_ahead = self.block_of(front) + 1;
+        (first_ahead..self.n_blocks)
+            .find(|&k| occ[k] > 0)
+            .map(|k| k as f64 * self.section.block_length_m - STOP_MARGIN_M)
+    }
+
+    /// Advances the simulation by one time step.
+    pub fn step(&mut self) {
+        let dt = self.config.dt_s;
+        let now = self.time_s();
+        let mut occ = self.occupancy();
+
+        // Admit the next waiting train once it is due and the first block is clear.
+        if let Some(t) = self.trains.iter_mut().find(|t| t.entered_s.is_none()) {
+            if t.spec.depart_s <= now && occ[0] == 0 {
+                t.entered_s = Some(now);
+                occ[0] += 1;
+            }
+        }
+
+        // Authority comes from start-of-step occupancy. That is conservative:
+        // trains only ever free blocks behind them.
+        let limits: Vec<Option<f64>> = self
+            .trains
+            .iter()
+            .map(|t| {
+                if t.is_active() {
+                    self.limit_of_authority(t.front_m, &occ)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let length_m = self.section.length_m;
+        for (t, limit) in self.trains.iter_mut().zip(limits) {
+            if !t.is_active() {
+                continue;
+            }
+            let p = t.spec.class.performance();
+            let distance = limit.map_or(f64::INFINITY, |l| l - t.front_m);
+            let wanted = (t.speed + p.accel * dt).min(kmh_to_ms(p.max_speed_kmh));
+            let safe = max_safe_speed(distance, p.service_brake, dt);
+            let hardest_braking = (t.speed - p.service_brake * dt).max(0.0);
+            let mut speed = wanted.min(safe).max(hardest_braking);
+            let mut front = t.front_m + speed * dt;
+            if let Some(l) = limit {
+                if front > l + 1e-6 {
+                    self.spads += 1;
+                    front = l;
+                    speed = 0.0;
+                }
+            }
+            t.front_m = front;
+            t.speed = speed;
+            if front - p.length_m >= length_m {
+                t.arrived_s = Some(now + dt);
+            }
+        }
+
+        self.step += 1;
+        let occ = self.occupancy();
+        let worst = occ.iter().copied().max().unwrap_or(0);
+        self.max_block_occupancy = self.max_block_occupancy.max(worst);
+        for t in &self.trains {
+            self.hash.write_f64(t.front_m);
+            self.hash.write_f64(t.speed);
+        }
+        if self.step >= self.next_frame_step {
+            self.record_frame(&occ);
+        }
+    }
+
+    fn record_frame(&mut self, occ: &[u32]) {
+        let trains = self
+            .trains
+            .iter()
+            .filter(|t| t.is_active())
+            .map(|t| TrainPosition {
+                number: t.spec.number,
+                front_m: round1(t.front_m),
+                rear_m: round1(t.front_m - t.length()),
+                speed_kmh: round1(ms_to_kmh(t.speed)),
+            })
+            .collect();
+        let aspects = self.aspects(occ);
+        self.frames.push(Frame {
+            time_s: self.time_s(),
+            trains,
+            aspects,
+        });
+        self.next_frame_step = self.step + self.config.trace_every_steps;
+    }
+
+    /// Runs until every train has left the section or the time limit is hit.
+    pub fn run(mut self) -> RunReport {
+        let occ = self.occupancy();
+        self.record_frame(&occ);
+        while !self.is_finished() && self.time_s() < self.config.max_time_s {
+            self.step();
+        }
+        self.into_report()
+    }
+
+    fn into_report(self) -> RunReport {
+        let block = self.section.block_length_m;
+        let signals_m = (0..self.n_blocks).map(|k| k as f64 * block).collect();
+        let trains = self
+            .trains
+            .iter()
+            .map(|t| TrainSummary {
+                number: t.spec.number,
+                class: t.spec.class,
+                depart_s: t.spec.depart_s,
+                entered_s: t.entered_s,
+                arrived_s: t.arrived_s,
+            })
+            .collect();
+        RunReport {
+            end_time_s: self.time_s(),
+            dt_s: self.config.dt_s,
+            checksum: self.hash.hex(),
+            section: self.section,
+            signals_m,
+            trains,
+            frames: self.frames,
+            spads: self.spads,
+            max_block_occupancy: self.max_block_occupancy,
+        }
+    }
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// A fictional 30 km double-line section, automatic signals every 1.2 km.
+pub fn demo_section() -> SectionConfig {
+    let station = |code: &str, name: &str, km: f64| Station {
+        code: code.to_string(),
+        name: name.to_string(),
+        position_m: km * 1000.0,
+    };
+    SectionConfig {
+        length_m: 30_000.0,
+        block_length_m: 1_200.0,
+        stations: vec![
+            station("NVG", "Navgaon", 0.0),
+            station("KSP", "Kesarpur", 9.6),
+            station("AMJ", "Amrapur Junction", 19.2),
+            station("DHP", "Dhanpura", 30.0),
+        ],
+    }
+}
+
+/// A seeded timetable: one train every 4 to 6 minutes, mixed classes,
+/// unique five-digit numbers. Panics above 999 trains.
+pub fn demo_timetable(seed: u64, count: usize) -> Vec<TrainSpec> {
+    assert!(count <= 999, "at most 999 demo trains");
+    let mut rng = SplitMix64::new(seed);
+    let mut used = BTreeSet::new();
+    let mut depart_s = 0.0;
+    let mut specs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let class = TrainClass::ALL[rng.below(TrainClass::ALL.len() as u64) as usize];
+        let (lo, hi) = class.number_range();
+        let mut number = lo + rng.below(u64::from(hi - lo + 1)) as u32;
+        while !used.insert(number) {
+            number = if number == hi { lo } else { number + 1 };
+        }
+        specs.push(TrainSpec {
+            number,
+            class,
+            depart_s,
+        });
+        depart_s += 240.0 + rng.below(121) as f64;
+    }
+    specs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_demo(seed: u64) -> RunReport {
+        let timetable = demo_timetable(seed, 12);
+        Simulation::new(demo_section(), RunConfig::default(), timetable).run()
+    }
+
+    #[test]
+    fn same_seed_replays_to_the_same_checksum() {
+        assert_eq!(run_demo(42).checksum, run_demo(42).checksum);
+    }
+
+    #[test]
+    fn different_seeds_give_different_runs() {
+        assert_ne!(run_demo(1).checksum, run_demo(2).checksum);
+    }
+
+    #[test]
+    fn demo_runs_are_safe_and_every_train_arrives() {
+        for seed in 0..20 {
+            let r = run_demo(seed);
+            assert_eq!(r.spads, 0, "seed {seed}");
+            assert!(r.max_block_occupancy <= 1, "seed {seed}");
+            assert!(r.trains.iter().all(|t| t.arrived_s.is_some()), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn lone_train_matches_the_analytic_run_time() {
+        let section = demo_section();
+        for class in TrainClass::ALL {
+            let spec = TrainSpec {
+                number: 1,
+                class,
+                depart_s: 0.0,
+            };
+            let r = Simulation::new(section.clone(), RunConfig::default(), vec![spec]).run();
+            let p = class.performance();
+            let v = kmh_to_ms(p.max_speed_kmh);
+            let accel_time = v / p.accel;
+            let accel_distance = v * v / (2.0 * p.accel);
+            let distance = section.length_m + p.length_m;
+            let expected = accel_time + (distance - accel_distance) / v;
+            let got = r.trains[0].arrived_s.unwrap();
+            let error = (got - expected).abs() / expected;
+            assert!(error < 0.01, "{class:?}: got {got}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn aspects_step_down_towards_an_occupied_block() {
+        let section = demo_section();
+        let block = section.block_length_m;
+        let spec = TrainSpec {
+            number: 90001,
+            class: TrainClass::Suburban,
+            depart_s: 0.0,
+        };
+        let mut sim = Simulation::new(section, RunConfig::default(), vec![spec]);
+        sim.trains[0].entered_s = Some(0.0);
+        sim.trains[0].front_m = 5.0 * block + 500.0; // wholly inside block 5
+        let aspects = sim.aspects(&sim.occupancy());
+        assert_eq!(aspects[5], Aspect::Red);
+        assert_eq!(aspects[4], Aspect::Yellow);
+        assert_eq!(aspects[3], Aspect::DoubleYellow);
+        assert_eq!(aspects[2], Aspect::Green);
+        assert_eq!(aspects[6], Aspect::Green);
+    }
+
+    #[test]
+    fn timetable_numbers_are_unique() {
+        let specs = demo_timetable(9, 200);
+        let numbers: BTreeSet<u32> = specs.iter().map(|s| s.number).collect();
+        assert_eq!(numbers.len(), 200);
+    }
+}

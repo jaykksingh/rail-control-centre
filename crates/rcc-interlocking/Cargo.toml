@@ -1,0 +1,10 @@
+[package]
+name = "rcc-interlocking"
+description = "Route-setting interlocking in the style of an Electronic Interlocking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

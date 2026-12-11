@@ -1,0 +1,12 @@
+[package]
+name = "rcc-sim"
+description = "Fixed-step deterministic train simulator for automatic-block sections"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rcc-core.workspace = true
+serde.workspace = true

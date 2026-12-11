@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+node_modules/
+web/dist/
+.DS_Store
+*.log
+/runs/
+.venv/
+__pycache__/
