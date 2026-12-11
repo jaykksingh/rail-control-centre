@@ -138,8 +138,14 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(section: SectionConfig, config: RunConfig, mut timetable: Vec<TrainSpec>) -> Self {
-        assert!(section.block_length_m > 0.0, "block length must be positive");
-        assert!(section.length_m >= section.block_length_m, "section too short");
+        assert!(
+            section.block_length_m > 0.0,
+            "block length must be positive"
+        );
+        assert!(
+            section.length_m >= section.block_length_m,
+            "section too short"
+        );
         assert!(config.dt_s > 0.0 && config.trace_every_steps > 0);
         timetable.sort_by(|a, b| {
             a.depart_s
@@ -428,7 +434,10 @@ mod tests {
             let r = run_demo(seed);
             assert_eq!(r.spads, 0, "seed {seed}");
             assert!(r.max_block_occupancy <= 1, "seed {seed}");
-            assert!(r.trains.iter().all(|t| t.arrived_s.is_some()), "seed {seed}");
+            assert!(
+                r.trains.iter().all(|t| t.arrived_s.is_some()),
+                "seed {seed}"
+            );
         }
     }
 

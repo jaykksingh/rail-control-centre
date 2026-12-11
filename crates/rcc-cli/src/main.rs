@@ -63,7 +63,11 @@ fn demo(args: &[String]) -> Result<(), String> {
         None => println!("{json}"),
     }
 
-    let arrived = report.trains.iter().filter(|t| t.arrived_s.is_some()).count();
+    let arrived = report
+        .trains
+        .iter()
+        .filter(|t| t.arrived_s.is_some())
+        .count();
     eprintln!(
         "seed {seed}: {arrived}/{trains} trains through in {:.1} min, \
          SPADs {}, max trains per block {}, checksum {}",

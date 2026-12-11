@@ -49,7 +49,10 @@ impl Route {
             entry_signal: entry_signal.to_string(),
             sections: sections.iter().map(|s| s.to_string()).collect(),
             overlap: Vec::new(),
-            points: points.iter().map(|(p, lie)| (p.to_string(), *lie)).collect(),
+            points: points
+                .iter()
+                .map(|(p, lie)| (p.to_string(), *lie))
+                .collect(),
         }
     }
 
@@ -247,9 +250,8 @@ impl Interlocking {
             .filter_map(|id| self.routes.get(id))
             .filter(|r| r.entry_signal == signal)
             .any(|r| {
-                r.all_sections().all(|s| {
-                    !self.occupied.contains(s) && self.section_locks.get(s) == Some(&r.id)
-                })
+                r.all_sections()
+                    .all(|s| !self.occupied.contains(s) && self.section_locks.get(s) == Some(&r.id))
             })
     }
 }
