@@ -7,7 +7,7 @@
 //! Setting the route locks all of these. They are released section by section
 //! as the train clears them (sectional route release).
 //!
-//! Approach locking, flank protection and level-crossing gates come in session 2;
+//! Approach locking, flank protection and level-crossing gates are not built yet;
 //! see `docs/ROADMAP.md`.
 
 pub mod layouts;
@@ -138,6 +138,11 @@ impl Interlocking {
 
     pub fn is_set(&self, id: &str) -> bool {
         self.set_routes.contains(id)
+    }
+
+    /// Ids of every route that is currently set, in order.
+    pub fn set_route_ids(&self) -> impl Iterator<Item = &String> {
+        self.set_routes.iter()
     }
 
     pub fn point(&self, id: &str) -> Option<PointPosition> {

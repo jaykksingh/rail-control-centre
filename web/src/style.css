@@ -300,3 +300,49 @@ th {
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
+
+svg .sec {
+  stroke: var(--axis);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+
+svg .sec.locked {
+  stroke: var(--series-1);
+  stroke-dasharray: 8 5;
+}
+
+svg .sec.busy {
+  stroke: var(--text-primary);
+  stroke-width: 8;
+  stroke-dasharray: none;
+}
+
+svg .point {
+  fill: var(--text-primary);
+}
+
+.oplog {
+  font-size: 12px;
+  margin-top: 8px;
+  color: var(--text-secondary);
+}
+
+.oplog div {
+  padding: 1px 0;
+}
+
+.oplog .routes {
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.oplog .refused {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.oplog .mono {
+  font-variant-numeric: tabular-nums;
+}

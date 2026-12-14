@@ -1,9 +1,8 @@
 # Design
 
 Rail Control Centre models railway operation the way it works on Indian
-Railways: absolute and automatic block working, colour-light signalling,
-route-setting interlocking, crossings and precedences on single lines, and a
-section controller managing it all on a time-distance control chart.
+Railways: automatic block working, colour-light signalling and route-setting
+interlocking at a station, shown on a time-distance control chart.
 
 It is an independent simulation for learning and testing. It is not affiliated
 with, endorsed by or derived from Indian Railways or any of its systems, and it
@@ -22,20 +21,18 @@ describes Indian practice, it is a simplified model of it.
 | Track circuits / axle counters | Each track section reports occupied or clear. |
 | Train numbers | Five-digit numbers; ranges in the demo are illustrative. |
 
-Organisationally, a section belongs to a division; one section controller works
-a stretch of line. The model has one controller per generated section.
-
 ## 2. Block working
 
 **Absolute Block System.** Between two stations only one train may be in the
 block section at a time. The station in rear may send a train only after the
-station in advance has given *Line Clear*. On single line, Line Clear is given
-for one direction at a time, which is what makes crossings necessary.
+station in advance has given *Line Clear*. This is background only: the
+simulator does not model Line Clear yet.
 
 **Automatic Block Signalling.** On busy double-line routes, the line between
 stations is cut into short automatic block sections, each guarded by an
 automatic stop signal that clears by itself as trains move on. The demo
-section uses this, with signals every 1.2 km.
+section uses this, with signals every 1.2 km. Inside the station the block
+rule is replaced by routes (section 4).
 
 ## 3. Signals
 
@@ -83,22 +80,46 @@ entry signal clears only while all of that still holds, and goes back to red as
 soon as the train enters the route. Sections are released one by one as the
 train clears them, then the overlap and points (sectional route release).
 
-Built now (`rcc-interlocking`): route setting, conflicting-route locking,
+Built (`rcc-interlocking`): route setting, conflicting-route locking,
 overlaps, point locking, signal replacement, sectional release, and a conflict
-table that is checked against route setting.
+table that is checked against route setting. Points stay locked until the whole
+route is released (a conservative simplification).
+Not built: approach locking, flank protection, point detection, calling-on and
+shunt routes, level-crossing gates.
 
-Planned (session 2): approach locking with a timed cancellation, flank
-protection, point detection, calling-on and shunt routes, and interlocked
-level-crossing gates (the gate must be closed and locked before the protecting
-signal can clear).
+### In the simulator
 
-## 5. Station classes
+The demo station Kesarpur (KSP) is worked by this interlocking, using the
+single-line crossing-station layout (`layouts::crossing_station`). Only the up
+direction is run, so routes S1 (home), S3 and S4 (starters) are used and the
+down-direction routes are not.
 
-The general rules group stations into classes (A, B, C and others) that decide
-when Line Clear may be given. Class B, the most common, is the first one
-modelled. Others are added as configuration of the same interlocking.
+```
+ home S1                                           starters S3 (main), S4 (loop)
+   |                                                   |
+ ==P1==(101)=============== MAIN  ====================(102)==P2==EA==>
+          \                                           /
+           \=============== LOOP  ===================/
+```
 
-## 6. Trains
+- A train needs a receiving route (S1-MAIN or S1-LOOP) to pass the home
+  signal and a despatching route (S3-EAST or S4-EAST) to pass the starter.
+  Without one it brakes to a stop 10 m short of the signal.
+- Only the train at the head of the queue within 3 km of the home signal may
+  ask for a receiving route, so a train stuck behind another cannot lock the
+  station. Requests are served in order of train priority.
+- Passenger and goods trains want the loop and halt at the starter for 120 s;
+  if the loop is refused they are offered the main line and run through.
+  Other classes run through on the main line.
+- Sections occupied by trains feed `set_occupied`; routes release as the tail
+  clears each section. Every refusal, route set, release and points move is
+  recorded as an event in the replay.
+- The automatic block rule is switched off between the home and the advanced
+  starter (two blocks at KSP); the routes and track sections stand in for it.
+- Every step the simulator checks that no two set routes conflict and that no
+  station track section holds two trains. Both counts must be zero.
+
+## 5. Trains
 
 | Class | Priority | Max speed | Accel | Service brake | Length |
 | --- | --- | --- | --- | --- | --- |
@@ -111,44 +132,21 @@ modelled. Others are added as configuration of the same interlocking.
 These are illustrative values, not official figures. Braking is constant
 deceleration: stopping distance is `v² / 2b`.
 
-## 7. Dispatching
+Every train stays on a braking curve that ends before the first red signal
+(block or station) ahead, and the simulator counts any signal passed at danger
+(SPAD). The count must be zero.
 
-The section controller's tools, and what each becomes in the model:
-
-- **Working timetable (WTT):** the booked path of every train, including goods
-  paths. This is the input to the timetable solver.
-- **Control chart:** time across, distance up, one line per train. The main
-  screen of the web UI.
-- **Crossing:** on single line, one train waits in a loop while the opposing
-  train passes on the main line.
-- **Precedence:** a faster train overtakes a slower one that is held in a loop.
-- **Punctuality:** delay in minutes against the WTT at each station, and how
-  far a delay spreads to other trains.
-
-## 8. Train protection
-
-A later session adds an onboard automatic train protection layer modelled on
-Kavach-style systems: each train knows its movement authority and braking
-curve, and the system brakes automatically before a red signal or an
-over-speed. The simulator already keeps every train on a braking curve that
-ends before the first red signal, and counts any signal passed at danger
-(SPAD). The required count is zero.
-
-## 9. Architecture
+## 6. Architecture
 
 ```
 crates/
   rcc-core          units, train classes, aspects, braking, seeded RNG, checksums
   rcc-interlocking  routes, locking, conflict table, sample layouts
-  rcc-sim           fixed-step simulator, replay frames, demo section and timetable
-  rcc-cli           `rcc` binary: runs scenarios, writes replays as JSON
-web/                TypeScript viewer: control chart, section view, train table
+  rcc-sim           fixed-step simulator, station control, replay frames, demo section
+  rcc-cli           `rcc` binary: writes replays as JSON, prints the operator log
+web/                TypeScript viewer: control chart, section view, station panel
 docs/               this design and the roadmap
 ```
-
-Planned additions: `rcc-checker` (exhaustive model checker), `rcc-timetable`
-(solver and dispatcher), `rcc-server` (WebSocket server for the live board),
-and `tools/` (Python cross-checks with OR-Tools).
 
 ### Determinism rules
 

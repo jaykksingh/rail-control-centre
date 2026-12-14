@@ -6,6 +6,14 @@
 //! block only when it is clear, and every train stays on a braking curve that
 //! stops it [`STOP_MARGIN_M`] short of the first red signal ahead. The section
 //! beyond the far end is assumed clear.
+//!
+//! One station on the line (Kesarpur) is worked by the route-setting
+//! interlocking in `rcc-interlocking`. Inside the station the automatic block
+//! rule is replaced by routes: a train passes the home and starter signals only
+//! while it holds a route, and a refused request holds it at the signal. See
+//! [`station`].
+
+pub mod station;
 
 use std::collections::BTreeSet;
 
@@ -16,6 +24,7 @@ use rcc_core::rng::SplitMix64;
 use rcc_core::train::TrainClass;
 use rcc_core::units::{kmh_to_ms, ms_to_kmh};
 use serde::Serialize;
+use station::{Event, StationControl, StationFrame, StationGeometry, TrainView};
 
 /// Trains stop this far short of a red signal.
 pub const STOP_MARGIN_M: f64 = 10.0;
@@ -33,6 +42,8 @@ pub struct SectionConfig {
     pub length_m: f64,
     pub block_length_m: f64,
     pub stations: Vec<Station>,
+    /// The station worked by the interlocking, if the section has one.
+    pub station: Option<StationGeometry>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +88,7 @@ pub struct Frame {
     pub time_s: f64,
     pub trains: Vec<TrainPosition>,
     pub aspects: Vec<Aspect>,
+    pub station: Option<StationFrame>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,7 +114,28 @@ pub struct RunReport {
     pub spads: u32,
     /// Most trains seen in one block section at once. Must be at most one.
     pub max_block_occupancy: u32,
+    /// Operator log: routes set, refused and released, and points moved.
+    pub events: Vec<Event>,
+    /// Steps in which two conflicting routes were set together. Must be zero.
+    pub route_conflicts: u32,
+    /// Steps in which a station track section held two trains. Must be zero.
+    pub station_overlaps: u32,
 }
+
+impl RunReport {
+    /// The operator log as text lines, on the 24-hour clock (t = 0 is 06:00).
+    pub fn operator_log(&self) -> Vec<String> {
+        let code = self
+            .section
+            .station
+            .as_ref()
+            .map_or("", |g| g.code.as_str());
+        station::operator_log(code, &self.events, CLOCK_START_S)
+    }
+}
+
+/// Simulation time 0 is shown as 06:00 on the 24-hour clock.
+pub const CLOCK_START_S: f64 = 6.0 * 3600.0;
 
 #[derive(Debug, Clone)]
 struct TrainState {
@@ -134,6 +167,9 @@ pub struct Simulation {
     frames: Vec<Frame>,
     spads: u32,
     max_block_occupancy: u32,
+    station: Option<StationControl>,
+    /// Block sections inside the station, where routes replace the block rule.
+    interior: std::ops::Range<usize>,
 }
 
 impl Simulation {
@@ -153,6 +189,19 @@ impl Simulation {
                 .then(a.number.cmp(&b.number))
         });
         let n_blocks = (section.length_m / section.block_length_m).ceil() as usize;
+        let mut interior = 0..0;
+        if let Some(g) = &section.station {
+            let b = section.block_length_m;
+            assert!(
+                (g.home_m / b).fract() == 0.0 && (g.exit_m / b).fract() == 0.0,
+                "station signals must stand on block signals"
+            );
+            interior = (g.home_m / b) as usize..(g.exit_m / b) as usize;
+        }
+        let station = section
+            .station
+            .clone()
+            .map(|g| StationControl::new(g, timetable.len()));
         let trains = timetable
             .into_iter()
             .map(|spec| TrainState {
@@ -174,6 +223,8 @@ impl Simulation {
             frames: Vec::new(),
             spads: 0,
             max_block_occupancy: 0,
+            station,
+            interior,
         }
     }
 
@@ -208,6 +259,10 @@ impl Simulation {
             for c in &mut counts[lo..=hi] {
                 *c += 1;
             }
+        }
+        // Inside the station, routes and track sections stand in for blocks.
+        for c in &mut counts[self.interior.clone()] {
+            *c = 0;
         }
         counts
     }
@@ -249,16 +304,37 @@ impl Simulation {
             }
         }
 
+        if let Some(st) = self.station.as_mut() {
+            let views: Vec<TrainView> = self
+                .trains
+                .iter()
+                .map(|t| TrainView {
+                    number: t.spec.number,
+                    class: t.spec.class,
+                    front_m: t.front_m,
+                    rear_m: t.front_m - t.spec.class.performance().length_m,
+                    speed: t.speed,
+                    active: t.is_active(),
+                })
+                .collect();
+            st.update(now, &views);
+        }
+
         // Authority comes from start-of-step occupancy. That is conservative:
         // trains only ever free blocks behind them.
         let limits: Vec<Option<f64>> = self
             .trains
             .iter()
-            .map(|t| {
-                if t.is_active() {
-                    self.limit_of_authority(t.front_m, &occ)
-                } else {
-                    None
+            .enumerate()
+            .map(|(i, t)| {
+                if !t.is_active() {
+                    return None;
+                }
+                let block = self.limit_of_authority(t.front_m, &occ);
+                let station = self.station.as_ref().and_then(|s| s.limit(i, t.front_m));
+                match (block, station) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
                 }
             })
             .collect();
@@ -314,11 +390,20 @@ impl Simulation {
                 speed_kmh: round1(ms_to_kmh(t.speed)),
             })
             .collect();
-        let aspects = self.aspects(occ);
+        // The home signal shows red unless a route is set for it.
+        let mut view = occ.to_vec();
+        if let Some(st) = &self.station {
+            if !st.home_clear() {
+                view[self.interior.start] = 1;
+            }
+        }
+        let aspects = self.aspects(&view);
+        let station = self.station.as_ref().map(|s| s.frame());
         self.frames.push(Frame {
             time_s: self.time_s(),
             trains,
             aspects,
+            station,
         });
         self.next_frame_step = self.step + self.config.trace_every_steps;
     }
@@ -347,6 +432,14 @@ impl Simulation {
                 arrived_s: t.arrived_s,
             })
             .collect();
+        let (route_conflicts, station_overlaps) = self
+            .station
+            .as_ref()
+            .map_or((0, 0), |s| (s.route_conflicts, s.section_overlaps));
+        let events = self
+            .station
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.events().to_vec());
         RunReport {
             end_time_s: self.time_s(),
             dt_s: self.config.dt_s,
@@ -357,6 +450,9 @@ impl Simulation {
             frames: self.frames,
             spads: self.spads,
             max_block_occupancy: self.max_block_occupancy,
+            events,
+            route_conflicts,
+            station_overlaps,
         }
     }
 }
@@ -381,6 +477,7 @@ pub fn demo_section() -> SectionConfig {
             station("AMJ", "Amrapur Junction", 19.2),
             station("DHP", "Dhanpura", 30.0),
         ],
+        station: Some(StationGeometry::kesarpur(9_600.0)),
     }
 }
 
@@ -443,7 +540,10 @@ mod tests {
 
     #[test]
     fn lone_train_matches_the_analytic_run_time() {
-        let section = demo_section();
+        let section = SectionConfig {
+            station: None,
+            ..demo_section()
+        };
         for class in TrainClass::ALL {
             let spec = TrainSpec {
                 number: 1,
@@ -481,6 +581,141 @@ mod tests {
         assert_eq!(aspects[3], Aspect::DoubleYellow);
         assert_eq!(aspects[2], Aspect::Green);
         assert_eq!(aspects[6], Aspect::Green);
+    }
+
+    fn run_busy(seed: u64, trains: usize) -> RunReport {
+        let timetable = demo_timetable(seed, trains);
+        Simulation::new(demo_section(), RunConfig::default(), timetable).run()
+    }
+
+    #[test]
+    fn no_two_conflicting_routes_are_ever_set_together() {
+        use rcc_interlocking::conflicts;
+        use rcc_interlocking::layouts::crossing_station;
+        use station::EventKind;
+
+        let routes = crossing_station();
+        let route = |id: &str| routes.iter().find(|r| r.id == id).unwrap();
+        let mut refusals = 0;
+        for seed in 0..12 {
+            let r = run_busy(seed, if seed % 2 == 0 { 12 } else { 40 });
+            assert_eq!(r.route_conflicts, 0, "seed {seed}");
+            assert_eq!(r.station_overlaps, 0, "seed {seed}");
+            assert_eq!(r.spads, 0, "seed {seed}");
+            assert!(r.max_block_occupancy <= 1, "seed {seed}");
+            assert!(r.trains.iter().all(|t| t.arrived_s.is_some()));
+
+            // Replay the operator log: each route set must be compatible with
+            // every route still set at that moment.
+            let mut set: BTreeSet<String> = BTreeSet::new();
+            for e in &r.events {
+                match e.kind {
+                    EventKind::RouteSet => {
+                        for other in &set {
+                            assert!(
+                                !conflicts(route(&e.subject), route(other)),
+                                "seed {seed}: {} set while {other} set",
+                                e.subject
+                            );
+                        }
+                        assert!(set.insert(e.subject.clone()));
+                    }
+                    EventKind::RouteReleased => assert!(set.remove(&e.subject)),
+                    EventKind::RouteRefused => refusals += 1,
+                    EventKind::PointsMoved => {}
+                }
+            }
+            // The same holds in every recorded replay frame.
+            for f in &r.frames {
+                let st = f.station.as_ref().unwrap();
+                for a in &st.routes {
+                    for b in st.routes.iter().filter(|b| *b != a) {
+                        assert!(!conflicts(route(a), route(b)), "seed {seed}: {a} with {b}");
+                    }
+                }
+            }
+        }
+        assert!(refusals > 0, "the busy runs should force some refusals");
+    }
+
+    #[test]
+    fn a_refused_route_holds_the_train_at_the_signal() {
+        // Two goods trains close together: the second asks for the loop while
+        // the first still holds it, and must wait at the home signal.
+        let goods = |number, depart_s| TrainSpec {
+            number,
+            class: TrainClass::Freight,
+            depart_s,
+        };
+        let r = Simulation::new(
+            demo_section(),
+            RunConfig::default(),
+            vec![goods(80001, 0.0), goods(80002, 300.0)],
+        )
+        .run();
+        assert_eq!(r.spads, 0);
+        assert!(r.trains.iter().all(|t| t.arrived_s.is_some()));
+        let first_set = |train| {
+            r.events
+                .iter()
+                .find(|e| e.train == Some(train) && matches!(e.kind, station::EventKind::RouteSet))
+                .map(|e| e.time_s)
+        };
+        let refused = r
+            .events
+            .iter()
+            .any(|e| e.train == Some(80002) && matches!(e.kind, station::EventKind::RouteRefused));
+        assert!(refused);
+        assert!(first_set(80002).unwrap() > first_set(80001).unwrap());
+        let log = r.operator_log();
+        assert!(log
+            .iter()
+            .any(|l| l.contains("route S1-LOOP set and locked for train 80001")));
+    }
+
+    #[test]
+    fn lone_trains_use_the_station_as_designed() {
+        let run_one = |class| {
+            let spec = TrainSpec {
+                number: 1,
+                class,
+                depart_s: 0.0,
+            };
+            Simulation::new(demo_section(), RunConfig::default(), vec![spec]).run()
+        };
+        let plain = |class| {
+            let spec = TrainSpec {
+                number: 1,
+                class,
+                depart_s: 0.0,
+            };
+            let section = SectionConfig {
+                station: None,
+                ..demo_section()
+            };
+            Simulation::new(section, RunConfig::default(), vec![spec]).run()
+        };
+        // An express runs through on the main line with no delay.
+        let r = run_one(TrainClass::PremiumExpress);
+        assert_eq!(
+            r.trains[0].arrived_s,
+            plain(TrainClass::PremiumExpress).trains[0].arrived_s
+        );
+        assert!(r.events.iter().any(|e| e.subject == "S1-MAIN"));
+        // A goods train takes the loop and halts at the starter for the booked time.
+        let r = run_one(TrainClass::Freight);
+        let delay = r.trains[0].arrived_s.unwrap()
+            - plain(TrainClass::Freight).trains[0].arrived_s.unwrap();
+        assert!(delay >= station::LOOP_HALT_S, "delay {delay}");
+        assert!(r.events.iter().any(|e| e.subject == "S4-EAST"));
+    }
+
+    #[test]
+    fn operator_log_lines_carry_clock_and_station() {
+        let r = run_busy(42, 12);
+        let log = r.operator_log();
+        assert_eq!(log.len(), r.events.len());
+        assert!(log[0].starts_with("06:") && log[0].contains("  KSP  route "));
     }
 
     #[test]

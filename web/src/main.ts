@@ -18,10 +18,34 @@ interface TrainPosition {
   speed_kmh: number;
 }
 
+interface StationGeometry {
+  code: string;
+  home_m: number;
+  starter_m: number;
+  exit_m: number;
+  sections: { name: string; from_m: number; to_m: number }[];
+}
+
+interface StationFrame {
+  routes: string[];
+  points: { name: string; position: "Normal" | "Reverse" }[];
+  signals: { name: string; clear: boolean }[];
+  occupied: string[];
+}
+
+interface LogEvent {
+  time_s: number;
+  kind: "route_set" | "route_refused" | "route_released" | "points_moved";
+  train: number | null;
+  subject: string;
+  detail: string;
+}
+
 interface Frame {
   time_s: number;
   trains: TrainPosition[];
   aspects: Aspect[];
+  station: StationFrame | null;
 }
 
 interface TrainSummary {
@@ -33,7 +57,7 @@ interface TrainSummary {
 }
 
 interface RunReport {
-  section: { length_m: number; block_length_m: number; stations: Station[] };
+  section: { length_m: number; block_length_m: number; stations: Station[]; station: StationGeometry | null };
   signals_m: number[];
   dt_s: number;
   end_time_s: number;
@@ -42,6 +66,9 @@ interface RunReport {
   checksum: string;
   spads: number;
   max_block_occupancy: number;
+  events: LogEvent[];
+  route_conflicts: number;
+  station_overlaps: number;
 }
 
 // ---- Presentation constants ----------------------------------------------
@@ -279,7 +306,10 @@ function drawSection(svg: SVGSVGElement, r: RunReport): (frame: number) => void 
     }
 
     // Signals: post, lamp(s), and the aspect code so colour is never the only cue.
+    const g = r.section.station;
     r.signals_m.forEach((pos, k) => {
+      // Inside the station, routes replace the automatic signals (see the station panel).
+      if (g && pos > g.home_m && pos < g.exit_m) return;
       const aspect = f.aspects[k];
       const px = sx(pos);
       svgEl("line", { x1: px, x2: px, y1: trackY - 4, y2: trackY - 40, class: "post" }, layer);
@@ -304,6 +334,117 @@ function drawSection(svg: SVGSVGElement, r: RunReport): (frame: number) => void 
         class: "number",
       });
     }
+  };
+}
+
+// ---- Station panel: routes, points and signals of the interlocked station ---
+
+/** Track sections each up-direction route locks. Mirrors `crossing_station()` in rcc-interlocking. */
+const ROUTE_SECTIONS: Record<string, string[]> = {
+  "S1-MAIN": ["P1", "MAIN"],
+  "S1-LOOP": ["P1", "LOOP"],
+  "S3-EAST": ["P2", "EA"],
+  "S4-EAST": ["P2", "EA"],
+};
+
+function drawStation(svg: SVGSVGElement, list: HTMLElement, r: RunReport): (frame: number) => void {
+  const g = r.section.station!;
+  const W = 960;
+  const H = 200;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const left = 40;
+  const right = W - 40;
+  const end = g.sections.reduce((m, s) => Math.max(m, s.to_m), 0);
+  const x = (pos: number) => left + ((pos - g.home_m) / (end - g.home_m)) * (right - left);
+  const yMain = 80;
+  const yLoop = 140;
+  const ext = (name: string) => g.sections.find((s) => s.name === name)!;
+
+  const secLine = (name: string, x0: number, x1: number, y0: number, y1: number) => {
+    const line = svgEl("line", { x1: x0, x2: x1, y1: y0, y2: y1, class: "sec" }, svg);
+    return { name, line };
+  };
+  const p1 = ext("P1");
+  const ln = ext("MAIN");
+  const p2 = ext("P2");
+  const ea = ext("EA");
+  const pieces = [
+    secLine("P1", x(p1.from_m), x(p1.to_m), yMain, yMain),
+    secLine("MAIN", x(ln.from_m), x(ln.to_m), yMain, yMain),
+    secLine("LOOP", x(ln.from_m) + 30, x(ln.to_m) - 30, yLoop, yLoop),
+    secLine("LOOP", x(p1.to_m), x(ln.from_m) + 30, yMain, yLoop),
+    secLine("LOOP", x(ln.to_m) - 30, x(p2.from_m), yLoop, yMain),
+    secLine("P2", x(p2.from_m), x(p2.to_m), yMain, yMain),
+    secLine("EA", x(ea.from_m), x(ea.to_m), yMain, yMain),
+  ];
+  for (const sec of g.sections) {
+    const px = x((sec.from_m + sec.to_m) / 2);
+    const py = sec.name === "LOOP" ? yLoop + 22 : sec.name === "MAIN" ? yMain - 16 : yMain + 22;
+    if (sec.name === "MAIN") {
+      svgText(svg, "MAIN line", { x: px, y: py, "text-anchor": "middle", class: "axis-label" });
+    } else if (sec.name === "LOOP") {
+      svgText(svg, "LOOP line", { x: px, y: py, "text-anchor": "middle", class: "axis-label" });
+    } else {
+      svgText(svg, sec.name, { x: px, y: py, "text-anchor": "middle", class: "axis-label" });
+    }
+  }
+
+  const pointLabels = new Map<string, SVGTextElement>();
+  const pointAt: [string, number][] = [
+    ["101", x(p1.to_m)],
+    ["102", x(p2.from_m)],
+  ];
+  for (const [name, px] of pointAt) {
+    svgEl("circle", { cx: px, cy: yMain, r: 4, class: "point" }, svg);
+    const label = svgEl("text", { x: px, y: yMain - 52, "text-anchor": "middle", class: "aspect-code" }, svg);
+    pointLabels.set(name, label);
+  }
+
+  const lamps = new Map<string, { lamp: SVGCircleElement; code: SVGTextElement }>();
+  const signalAt: [string, number, number][] = [
+    ["S1", x(g.home_m), yMain],
+    ["S3", x(g.starter_m), yMain],
+    ["S4", x(g.starter_m), yLoop],
+  ];
+  for (const [name, px, py] of signalAt) {
+    svgEl("line", { x1: px, x2: px, y1: py - 4, y2: py - 22, class: "post" }, svg);
+    const lamp = svgEl("circle", { cx: px, cy: py - 28, r: 5, class: "lamp" }, svg);
+    const code = svgEl("text", { x: px - 10, y: py - 24, "text-anchor": "end", class: "aspect-code" }, svg);
+    code.textContent = name;
+    lamps.set(name, { lamp, code });
+  }
+
+  return (i: number) => {
+    const f = r.frames[i];
+    const st = f.station;
+    if (!st) return;
+    const locked = new Set(st.routes.flatMap((id) => ROUTE_SECTIONS[id] ?? []));
+    const busy = new Set(st.occupied);
+    for (const { name, line } of pieces) {
+      line.setAttribute("class", `sec${locked.has(name) ? " locked" : ""}${busy.has(name) ? " busy" : ""}`);
+    }
+    for (const p of st.points) {
+      const label = pointLabels.get(p.name);
+      if (label) label.textContent = `${p.name} ${p.position === "Normal" ? "N" : "R"}`;
+    }
+    for (const s of st.signals) {
+      const l = lamps.get(s.name);
+      if (!l) continue;
+      l.lamp.setAttribute("fill", s.clear ? "var(--lamp-green)" : "var(--lamp-red)");
+      l.code.textContent = `${s.name} ${s.clear ? "G" : "R"}`;
+    }
+
+    const shown = r.events.filter((e) => e.time_s <= f.time_s).slice(-8);
+    list.innerHTML =
+      `<div class="routes">Routes set: ${st.routes.length ? st.routes.map(escapeHtml).join(", ") : "none"}</div>` +
+      (shown.length
+        ? shown
+            .map(
+              (e) =>
+                `<div class="${e.kind === "route_refused" ? "refused" : ""}"><span class="mono">${clock(e.time_s, true)}</span> ${escapeHtml(e.detail)}</div>`,
+            )
+            .join("")
+        : "<div>No route activity yet</div>");
   };
 }
 
@@ -341,6 +482,16 @@ function render(app: HTMLElement, r: RunReport): void {
           <div class="value">${r.spads}${r.spads === 0 ? '<span class="ok">✓ none</span>' : ""}</div></div>
         <div class="tile"><div class="label">Most trains in one block</div>
           <div class="value">${r.max_block_occupancy}${r.max_block_occupancy <= 1 ? '<span class="ok">✓ safe</span>' : ""}</div></div>
+        ${
+          r.section.station
+            ? `<div class="tile"><div class="label">Routes set / refused</div>
+          <div class="value">${r.events.filter((e) => e.kind === "route_set").length} / ${
+            r.events.filter((e) => e.kind === "route_refused").length
+          }</div></div>
+        <div class="tile"><div class="label">Conflicting routes set together</div>
+          <div class="value">${r.route_conflicts}${r.route_conflicts === 0 ? '<span class="ok">✓ none</span>' : ""}</div></div>`
+            : ""
+        }
         <div class="tile"><div class="label">Run checksum</div><div class="value mono">${r.checksum}</div></div>
       </div>
 
@@ -366,6 +517,19 @@ function render(app: HTMLElement, r: RunReport): void {
           <output id="readout"></output>
         </div>
       </section>
+
+      ${
+        r.section.station
+          ? `<section class="card">
+        <h2>Station ${escapeHtml(r.section.station.code)}: routes, points and signals</h2>
+        <p class="note">Worked by the route-setting interlocking. Locked sections are dashed, occupied sections are
+          heavy. Points show N (normal) or R (reverse); signals show G (clear) or R (at danger). A refused route
+          holds the train at the signal.</p>
+        <svg id="station" role="img" aria-label="Station routes, points and signals at the selected time"></svg>
+        <div class="oplog" id="oplog"></div>
+      </section>`
+          : ""
+      }
 
       <section class="card">
         <details>
@@ -394,11 +558,16 @@ function render(app: HTMLElement, r: RunReport): void {
     (i) => setFrame(i),
   );
 
+  const updateStation = r.section.station
+    ? drawStation(app.querySelector<SVGSVGElement>("#station")!, app.querySelector<HTMLElement>("#oplog")!, r)
+    : () => {};
+
   function setFrame(i: number): void {
     current = clamp(i, 0, r.frames.length - 1);
     slider.value = String(current);
     readout.textContent = clock(r.frames[current].time_s, true);
     updateSection(current);
+    updateStation(current);
     updateMarker(current);
   }
 
