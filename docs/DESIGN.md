@@ -142,10 +142,10 @@ Every train stays on a braking curve that ends before the first red signal
 crates/
   rcc-core          units, train classes, aspects, braking, seeded RNG, checksums
   rcc-interlocking  routes, locking, conflict table, sample layouts
-  rcc-sim           fixed-step simulator, station control, replay frames, demo section
-  rcc-cli           `rcc` binary: writes replays as JSON, prints the operator log
-web/                TypeScript viewer: control chart, section view, station panel
-docs/               this design and the roadmap
+  rcc-sim           fixed-step simulator, station control, operator commands, live stepping, demo section
+  rcc-cli           `rcc` binary: writes replays as JSON, prints the operator log, serves the live app
+web/                TypeScript control-room app: overview, section mimic, station panel, control chart, trains, log
+docs/               this design, the roadmap and screenshots
 ```
 
 ### Determinism rules
@@ -156,6 +156,30 @@ docs/               this design and the roadmap
 - Ordered maps (`BTreeMap`/`BTreeSet`) wherever iteration order matters.
 - Every step's train positions and speeds feed an FNV-1a checksum. Same seed,
   same checksum.
+
+### Live mode and the operator API
+
+`rcc serve` wraps the same simulator in `rcc_sim::live::LiveSim`. It reads no
+clock: the server thread passes the real time that has passed, and the
+simulation advances by that much times the speed, in whole 0.5 s steps. A run
+that nobody touches therefore ends on the same checksum as `rcc demo`.
+
+The browser only displays and requests. Operator commands go through the same
+interlocking as the trains' own requests:
+
+| Call | Meaning |
+| --- | --- |
+| `GET /api/state?cursor=N&frames=M` | The current frame, replay frames after `M`, log entries after `N`, train summaries and the safety counters. |
+| `GET /api/layout` | Section, signals, the eight routes with their sections and points, class table and timetable. |
+| `POST /api/route {"route": id}` | Ask for a route. Set (points move and lock) or refused, with the interlocking's reason. A route set with no train is taken up by the next train that asks for that entry signal. |
+| `POST /api/cancel {"route": id}` | Cancel a set route. Allowed only while its train has not passed the entry signal and can still stop; that train is then held at the signal. |
+| `POST /api/hold {"train": n}` | Stop the train at the nearest signal it can still stop at. At a block signal the operator hold counts as an occupied block, so the signals behind step down; at a station signal no route is requested for the train. |
+| `POST /api/release {"train": n}` | Let a held train go on. |
+| `POST /api/speed {"multiplier": x}`, `POST /api/pause {"paused": b}`, `POST /api/restart` | Clock control (0.1 to 600 times real time). |
+
+A refusal is a normal answer (`"ok": false`) and is written to the operator
+log; malformed requests get 400. The server listens on 127.0.0.1, answers one
+request per connection, and serves `web/dist` for everything else.
 
 ## Glossary
 

@@ -13,18 +13,19 @@
 //! while it holds a route, and a refused request holds it at the signal. See
 //! [`station`].
 
+pub mod live;
 pub mod station;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcc_core::aspect::Aspect;
-use rcc_core::braking::max_safe_speed;
+use rcc_core::braking::{max_safe_speed, stopping_distance};
 use rcc_core::checksum::Fnv1a;
 use rcc_core::rng::SplitMix64;
 use rcc_core::train::TrainClass;
 use rcc_core::units::{kmh_to_ms, ms_to_kmh};
 use serde::Serialize;
-use station::{Event, StationControl, StationFrame, StationGeometry, TrainView};
+use station::{Event, EventKind, StationControl, StationFrame, StationGeometry, TrainView};
 
 /// Trains stop this far short of a red signal.
 pub const STOP_MARGIN_M: f64 = 10.0;
@@ -74,12 +75,34 @@ pub struct TrainSpec {
     pub depart_s: f64,
 }
 
+/// What a train is doing, for the train table and the mimic tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainStatus {
+    Running,
+    WaitingAtSignal,
+    HaltedInLoop,
+    /// Held at its next signal by the operator.
+    Held,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TrainPosition {
     pub number: u32,
     pub front_m: f64,
     pub rear_m: f64,
     pub speed_kmh: f64,
+    pub status: TrainStatus,
+    /// Time lost against a free run from the start of the section, seconds.
+    pub delay_s: f64,
+}
+
+/// A signal held at red for a train by the operator.
+#[derive(Debug, Clone, Serialize)]
+pub struct HoldInfo {
+    pub train: u32,
+    pub signal: String,
+    pub position_m: f64,
 }
 
 /// One replay frame: where every train is and what every signal shows.
@@ -89,6 +112,9 @@ pub struct Frame {
     pub trains: Vec<TrainPosition>,
     pub aspects: Vec<Aspect>,
     pub station: Option<StationFrame>,
+    /// Operator holds in force. Empty (and left out of the JSON) in a replay.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<HoldInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,6 +130,8 @@ pub struct TrainSummary {
 pub struct RunReport {
     pub section: SectionConfig,
     pub signals_m: Vec<f64>,
+    /// Every route of the station's interlocking.
+    pub routes: Vec<station::RouteInfo>,
     pub dt_s: f64,
     pub end_time_s: f64,
     pub trains: Vec<TrainSummary>,
@@ -170,6 +198,8 @@ pub struct Simulation {
     station: Option<StationControl>,
     /// Block sections inside the station, where routes replace the block rule.
     interior: std::ops::Range<usize>,
+    /// Trains held at a block signal by the operator: train number to signal index.
+    block_holds: BTreeMap<u32, usize>,
 }
 
 impl Simulation {
@@ -225,6 +255,7 @@ impl Simulation {
             max_block_occupancy: 0,
             station,
             interior,
+            block_holds: BTreeMap::new(),
         }
     }
 
@@ -295,6 +326,7 @@ impl Simulation {
         let dt = self.config.dt_s;
         let now = self.time_s();
         let mut occ = self.occupancy();
+        self.apply_block_holds(&mut occ);
 
         // Admit the next waiting train once it is due and the first block is clear.
         if let Some(t) = self.trains.iter_mut().find(|t| t.entered_s.is_none()) {
@@ -304,20 +336,11 @@ impl Simulation {
             }
         }
 
-        if let Some(st) = self.station.as_mut() {
-            let views: Vec<TrainView> = self
-                .trains
-                .iter()
-                .map(|t| TrainView {
-                    number: t.spec.number,
-                    class: t.spec.class,
-                    front_m: t.front_m,
-                    rear_m: t.front_m - t.spec.class.performance().length_m,
-                    speed: t.speed,
-                    active: t.is_active(),
-                })
-                .collect();
-            st.update(now, &views);
+        if self.station.is_some() {
+            let views = self.views();
+            if let Some(st) = self.station.as_mut() {
+                st.update(now, &views);
+            }
         }
 
         // Authority comes from start-of-step occupancy. That is conservative:
@@ -379,19 +402,67 @@ impl Simulation {
     }
 
     fn record_frame(&mut self, occ: &[u32]) {
+        let frame = self.build_frame(occ);
+        self.frames.push(frame);
+        self.next_frame_step = self.step + self.config.trace_every_steps;
+    }
+
+    /// Records the opening frame. [`Simulation::run`] does this itself; a
+    /// caller that steps the simulation by hand does it once before stepping.
+    pub fn record_initial_frame(&mut self) {
+        let occ = self.occupancy();
+        self.record_frame(&occ);
+    }
+
+    /// The simulation as it is right now, whatever the frame interval.
+    pub fn current_frame(&self) -> Frame {
+        self.build_frame(&self.occupancy())
+    }
+
+    /// Frames recorded so far, one every `trace_every_steps` steps.
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    fn build_frame(&self, occ: &[u32]) -> Frame {
+        let now = self.time_s();
         let trains = self
             .trains
             .iter()
-            .filter(|t| t.is_active())
-            .map(|t| TrainPosition {
-                number: t.spec.number,
-                front_m: round1(t.front_m),
-                rear_m: round1(t.front_m - t.length()),
-                speed_kmh: round1(ms_to_kmh(t.speed)),
+            .enumerate()
+            .filter(|(_, t)| t.is_active())
+            .map(|(i, t)| {
+                let held = self.is_held(i);
+                let status = if held {
+                    TrainStatus::Held
+                } else if t.speed < 0.1 && t.front_m > 1.0 {
+                    if self
+                        .station
+                        .as_ref()
+                        .is_some_and(|s| s.in_loop_halt(i, now))
+                    {
+                        TrainStatus::HaltedInLoop
+                    } else {
+                        TrainStatus::WaitingAtSignal
+                    }
+                } else {
+                    TrainStatus::Running
+                };
+                let elapsed = now - t.entered_s.unwrap_or(now);
+                let free = free_run_s(t.spec.class, t.front_m.max(0.0));
+                TrainPosition {
+                    number: t.spec.number,
+                    front_m: round1(t.front_m),
+                    rear_m: round1(t.front_m - t.length()),
+                    speed_kmh: round1(ms_to_kmh(t.speed)),
+                    status,
+                    delay_s: round1((elapsed - free).max(0.0)),
+                }
             })
             .collect();
         // The home signal shows red unless a route is set for it.
         let mut view = occ.to_vec();
+        self.apply_block_holds(&mut view);
         if let Some(st) = &self.station {
             if !st.home_clear() {
                 view[self.interior.start] = 1;
@@ -399,13 +470,283 @@ impl Simulation {
         }
         let aspects = self.aspects(&view);
         let station = self.station.as_ref().map(|s| s.frame());
-        self.frames.push(Frame {
-            time_s: self.time_s(),
+        Frame {
+            time_s: now,
             trains,
             aspects,
             station,
-        });
-        self.next_frame_step = self.step + self.config.trace_every_steps;
+            holds: self.holds(),
+        }
+    }
+
+    fn views(&self) -> Vec<TrainView> {
+        self.trains
+            .iter()
+            .map(|t| TrainView {
+                number: t.spec.number,
+                class: t.spec.class,
+                front_m: t.front_m,
+                rear_m: t.front_m - t.length(),
+                speed: t.speed,
+                active: t.is_active(),
+            })
+            .collect()
+    }
+
+    /// A signal held at red by the operator counts as an occupied block, so
+    /// the train stops short of it and the signals behind it step down.
+    fn apply_block_holds(&self, occ: &mut [u32]) {
+        for &k in self.block_holds.values() {
+            occ[k] += 1;
+        }
+    }
+
+    /// Name of signal `k`: S1 is the home signal of the station, AS its
+    /// advanced starter, the rest are automatic signals A0, A1, ...
+    pub fn signal_name(&self, k: usize) -> String {
+        if self.station.is_some() && k == self.interior.start {
+            "S1".to_string()
+        } else if self.station.is_some() && k == self.interior.end {
+            "AS".to_string()
+        } else {
+            format!("A{k}")
+        }
+    }
+
+    fn is_held(&self, i: usize) -> bool {
+        self.block_holds.contains_key(&self.trains[i].spec.number)
+            || self.station.as_ref().is_some_and(|s| s.is_held(i))
+    }
+
+    fn holds(&self) -> Vec<HoldInfo> {
+        let b = self.section.block_length_m;
+        let mut out = Vec::new();
+        for (i, t) in self.trains.iter().enumerate() {
+            if !t.is_active() || !self.is_held(i) {
+                continue;
+            }
+            if let Some(&k) = self.block_holds.get(&t.spec.number) {
+                out.push(HoldInfo {
+                    train: t.spec.number,
+                    signal: self.signal_name(k),
+                    position_m: k as f64 * b,
+                });
+            } else if let Some((signal, position_m, _)) = self.next_signal(i) {
+                out.push(HoldInfo {
+                    train: t.spec.number,
+                    signal,
+                    position_m,
+                });
+            }
+        }
+        out
+    }
+
+    /// Every signal ahead of train `i`, nearest first: its name, its position
+    /// and, for an automatic block signal, its index. At the station the home
+    /// signal S1 and the starter (S3 or S4) are worked by routes, not blocks.
+    fn signals_ahead(&self, i: usize) -> Vec<(String, f64, Option<usize>)> {
+        let t = &self.trains[i];
+        let b = self.section.block_length_m;
+        let mut out = Vec::new();
+        let station = self.section.station.as_ref().zip(self.station.as_ref());
+        for k in self.block_of(t.front_m) + 1..self.n_blocks {
+            let position_m = k as f64 * b;
+            if let Some((g, st)) = station {
+                if k == self.interior.start {
+                    out.push(("S1".to_string(), g.home_m, None));
+                    continue;
+                }
+                if self.interior.contains(&k) {
+                    continue;
+                }
+                if k == self.interior.end && t.front_m < g.starter_m {
+                    out.push((st.starter_name(i).to_string(), g.starter_m, None));
+                }
+            }
+            out.push((self.signal_name(k), position_m, Some(k)));
+        }
+        out
+    }
+
+    /// The next signal ahead of train `i`.
+    fn next_signal(&self, i: usize) -> Option<(String, f64, Option<usize>)> {
+        self.signals_ahead(i).into_iter().next()
+    }
+
+    /// Whether train `i` can still stop short of a signal at `position_m`.
+    fn can_stop_before(&self, i: usize, position_m: f64) -> bool {
+        let t = &self.trains[i];
+        let brake = t.spec.class.performance().service_brake;
+        let room = position_m - STOP_MARGIN_M - t.front_m;
+        let needed = stopping_distance(t.speed, brake) + 2.0 * t.speed * self.config.dt_s;
+        room >= needed
+    }
+
+    fn active_train(&self, number: u32) -> Result<usize, String> {
+        let i = self
+            .trains
+            .iter()
+            .position(|t| t.spec.number == number)
+            .ok_or_else(|| format!("no train {number} in the timetable"))?;
+        if self.trains[i].is_active() {
+            Ok(i)
+        } else if self.trains[i].arrived_s.is_some() {
+            Err(format!("train {number} has left the section"))
+        } else {
+            Err(format!("train {number} has not entered the section yet"))
+        }
+    }
+
+    // ---- Operator commands -------------------------------------------------
+
+    /// The operator asks the interlocking for a route. On success returns the
+    /// points movements it caused; on refusal the reason. Both are logged.
+    pub fn request_route(&mut self, id: &str) -> Result<Vec<String>, String> {
+        let now = self.time_s();
+        let st = self.station.as_mut().ok_or("the section has no station")?;
+        st.operator_set(now, id)
+    }
+
+    /// The operator cancels a route that its train has not yet passed. The
+    /// train it was set for is held at the signal.
+    pub fn cancel_route(&mut self, id: &str) -> Result<(), String> {
+        let now = self.time_s();
+        let views = self.views();
+        let st = self.station.as_ref().ok_or("the section has no station")?;
+        if let Some(i) = st.holder_of(id) {
+            let at = match st.route_in_out(i) {
+                (Some(r), _) if r == id => st.geometry().home_m,
+                _ => st.geometry().starter_m,
+            };
+            if views[i].front_m < at - 1.0 && !self.can_stop_before(i, at) {
+                return Err(format!(
+                    "route {id} cannot be cancelled: train {} could no longer stop short of the signal",
+                    views[i].number
+                ));
+            }
+        }
+        let st = self.station.as_mut().ok_or("the section has no station")?;
+        if let Some(i) = st.operator_cancel(now, id, &views)? {
+            st.set_held(i, true);
+        }
+        Ok(())
+    }
+
+    /// Holds a train at its next signal: the signal stays at red for it.
+    /// Returns the signal's name.
+    pub fn hold_train(&mut self, number: u32) -> Result<String, String> {
+        let i = self.active_train(number)?;
+        if self.is_held(i) {
+            return Err(format!("train {number} is already held"));
+        }
+        let (name, _, block) = self
+            .signals_ahead(i)
+            .into_iter()
+            .find(|&(_, position_m, _)| self.can_stop_before(i, position_m))
+            .ok_or_else(|| format!("train {number} cannot stop before any signal ahead"))?;
+        let now = self.time_s();
+        match block {
+            Some(k) => {
+                self.block_holds.insert(number, k);
+            }
+            None => {
+                let views = self.views();
+                if let Some(st) = self.station.as_mut() {
+                    let (route_in, route_out) = st.route_in_out(i);
+                    let route = if name == "S1" { route_in } else { route_out }.map(String::from);
+                    if let Some(route) = route {
+                        st.operator_cancel(now, &route, &views)?;
+                    }
+                    st.set_held(i, true);
+                }
+            }
+        }
+        if let Some(st) = self.station.as_mut() {
+            st.log_operator(
+                now,
+                EventKind::TrainHeld,
+                Some(number),
+                &name,
+                format!("train {number} held at signal {name} by operator"),
+            );
+        }
+        Ok(name)
+    }
+
+    /// Lets a held train go on; its signal may clear again. Returns the
+    /// signal's name.
+    pub fn release_train(&mut self, number: u32) -> Result<String, String> {
+        let i = self.active_train(number)?;
+        if !self.is_held(i) {
+            return Err(format!("train {number} is not held"));
+        }
+        let name = match self.block_holds.get(&number) {
+            Some(&k) => self.signal_name(k),
+            None => self
+                .next_signal(i)
+                .map_or_else(String::new, |(name, _, _)| name),
+        };
+        self.block_holds.remove(&number);
+        let now = self.time_s();
+        if let Some(st) = self.station.as_mut() {
+            st.set_held(i, false);
+            st.log_operator(
+                now,
+                EventKind::TrainReleased,
+                Some(number),
+                &name,
+                format!("train {number} released at signal {name}"),
+            );
+        }
+        Ok(name)
+    }
+
+    /// Summary of every train in the timetable so far.
+    pub fn train_summaries(&self) -> Vec<TrainSummary> {
+        self.trains
+            .iter()
+            .map(|t| TrainSummary {
+                number: t.spec.number,
+                class: t.spec.class,
+                depart_s: t.spec.depart_s,
+                entered_s: t.entered_s,
+                arrived_s: t.arrived_s,
+            })
+            .collect()
+    }
+
+    pub fn section(&self) -> &SectionConfig {
+        &self.section
+    }
+
+    pub fn station(&self) -> Option<&StationControl> {
+        self.station.as_ref()
+    }
+
+    pub fn events(&self) -> &[Event] {
+        self.station.as_ref().map_or(&[], |s| s.events())
+    }
+
+    /// FNV-1a over every train's position and speed so far.
+    pub fn checksum(&self) -> String {
+        self.hash.hex()
+    }
+
+    pub fn spads(&self) -> u32 {
+        self.spads
+    }
+
+    pub fn max_block_occupancy(&self) -> u32 {
+        self.max_block_occupancy
+    }
+
+    /// Steps in which two conflicting routes were set together, and steps in
+    /// which a station track section held two trains. Both must be zero.
+    pub fn station_violations(&self) -> (u32, u32) {
+        self.station
+            .as_ref()
+            .map_or((0, 0), |s| (s.route_conflicts, s.section_overlaps))
     }
 
     /// Runs until every train has left the section or the time limit is hit.
@@ -440,7 +781,12 @@ impl Simulation {
             .station
             .as_ref()
             .map_or_else(Vec::new, |s| s.events().to_vec());
+        let routes = self
+            .station
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.route_infos());
         RunReport {
+            routes,
             end_time_s: self.time_s(),
             dt_s: self.config.dt_s,
             checksum: self.hash.hex(),
@@ -454,6 +800,19 @@ impl Simulation {
             route_conflicts,
             station_overlaps,
         }
+    }
+}
+
+/// Seconds a train of `class` needs to run `distance_m` from a standing start
+/// with nothing in its way.
+fn free_run_s(class: TrainClass, distance_m: f64) -> f64 {
+    let p = class.performance();
+    let v = kmh_to_ms(p.max_speed_kmh);
+    let ramp = v * v / (2.0 * p.accel);
+    if distance_m <= ramp {
+        (2.0 * distance_m / p.accel).sqrt()
+    } else {
+        v / p.accel + (distance_m - ramp) / v
     }
 }
 
@@ -622,7 +981,10 @@ mod tests {
                     }
                     EventKind::RouteReleased => assert!(set.remove(&e.subject)),
                     EventKind::RouteRefused => refusals += 1,
-                    EventKind::PointsMoved => {}
+                    EventKind::PointsMoved
+                    | EventKind::RouteCancelled
+                    | EventKind::TrainHeld
+                    | EventKind::TrainReleased => {}
                 }
             }
             // The same holds in every recorded replay frame.

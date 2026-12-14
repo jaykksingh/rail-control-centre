@@ -77,6 +77,12 @@ pub enum EventKind {
     RouteRefused,
     RouteReleased,
     PointsMoved,
+    /// The operator cancelled a route before its train passed the signal.
+    RouteCancelled,
+    /// The operator holds a train at its next signal.
+    TrainHeld,
+    /// The operator let a held train go on.
+    TrainReleased,
 }
 
 /// One entry in the operator log.
@@ -103,10 +109,37 @@ pub struct SignalState {
     pub clear: bool,
 }
 
+/// A route that is set, and the train it was set for (none for a route the
+/// operator set that no train has taken up yet).
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteHolder {
+    pub route: String,
+    pub train: Option<u32>,
+}
+
+/// A track section locked by a set route.
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionLock {
+    pub section: String,
+    pub route: String,
+}
+
+/// One route of the layout, for the operator panel.
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteInfo {
+    pub id: String,
+    pub signal: String,
+    pub sections: Vec<String>,
+    pub overlap: Vec<String>,
+    pub points: Vec<PointState>,
+}
+
 /// Station state at one replay frame.
 #[derive(Debug, Clone, Serialize)]
 pub struct StationFrame {
     pub routes: Vec<String>,
+    pub holders: Vec<RouteHolder>,
+    pub locked_sections: Vec<SectionLock>,
     pub points: Vec<PointState>,
     pub signals: Vec<SignalState>,
     pub occupied: Vec<String>,
@@ -131,6 +164,8 @@ enum Line {
 
 #[derive(Debug, Clone, Default)]
 struct TrainState {
+    /// Held at its next signal by the operator: no route is requested for it.
+    held: bool,
     line: Option<Line>,
     route_in: Option<String>,
     route_out: Option<String>,
@@ -143,6 +178,8 @@ pub struct StationControl {
     il: Interlocking,
     occupied: BTreeSet<String>,
     trains: Vec<TrainState>,
+    /// Train numbers by index, as last seen in `update`.
+    numbers: Vec<u32>,
     events: Vec<Event>,
     /// Steps in which two conflicting routes were set together. Must be zero.
     pub route_conflicts: u32,
@@ -163,6 +200,7 @@ impl StationControl {
             il: Interlocking::new(crossing_station()),
             occupied: BTreeSet::new(),
             trains: vec![TrainState::default(); n_trains],
+            numbers: vec![0; n_trains],
             events: Vec::new(),
             route_conflicts: 0,
             section_overlaps: 0,
@@ -210,15 +248,36 @@ impl StationControl {
                 })
             })
             .collect();
-        let signals = ["S1", "S3", "S4"]
+        let signals = ["S1", "S2", "S3", "S4", "S5", "S6"]
             .iter()
             .map(|s| SignalState {
                 name: (*s).to_string(),
                 clear: self.il.signal_clear(s),
             })
             .collect();
+        let holders = self
+            .il
+            .set_route_ids()
+            .map(|id| RouteHolder {
+                route: id.clone(),
+                train: self
+                    .holder_of(id)
+                    .and_then(|i| self.numbers.get(i).copied()),
+            })
+            .collect();
+        let locked_sections = self
+            .il
+            .routes()
+            .flat_map(|r| r.all_sections())
+            .filter_map(|s| self.il.section_lock(s).map(|by| (s.clone(), by.clone())))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .map(|(section, route)| SectionLock { section, route })
+            .collect();
         StationFrame {
             routes: self.il.set_route_ids().cloned().collect(),
+            holders,
+            locked_sections,
             points,
             signals,
             occupied: self.occupied.iter().cloned().collect(),
@@ -228,6 +287,9 @@ impl StationControl {
     /// Updates occupancy (releasing routes as trains clear), asks for routes
     /// that are due, and checks the safety invariants.
     pub fn update(&mut self, now: f64, views: &[TrainView]) {
+        for (n, v) in self.numbers.iter_mut().zip(views) {
+            *n = v.number;
+        }
         self.update_occupancy(now, views);
         self.note_halts(now, views);
         self.make_requests(now, views);
@@ -331,6 +393,9 @@ impl StationControl {
                 continue;
             }
             let prio = v.class.priority();
+            if t.held {
+                continue;
+            }
             if head == Some(i) {
                 pending.push((prio, i, Stage::In));
             } else if t.route_in.is_some() && t.route_out.is_none() && v.front_m >= home {
@@ -357,9 +422,19 @@ impl StationControl {
         } else {
             &[("S1-MAIN", Line::Main)]
         };
+        // A route the operator set ahead of the train is taken up first.
+        for (id, line) in [("S1-LOOP", Line::Loop), ("S1-MAIN", Line::Main)] {
+            if self.il.is_set(id) && self.holder_of(id).is_none() {
+                let t = &mut self.trains[i];
+                t.line = Some(line);
+                t.route_in = Some(id.to_string());
+                t.last_refusal = None;
+                return;
+            }
+        }
         let mut refusals = Vec::new();
         for &(id, line) in attempts {
-            match self.try_set(now, v, id) {
+            match self.try_set(now, Some(v), id) {
                 Ok(()) => {
                     self.log_refusals(now, i, v, &refusals);
                     let t = &mut self.trains[i];
@@ -379,7 +454,13 @@ impl StationControl {
             Some(Line::Loop) => "S4-EAST",
             _ => "S3-EAST",
         };
-        match self.try_set(now, v, id) {
+        if self.il.is_set(id) && self.holder_of(id).is_none() {
+            let t = &mut self.trains[i];
+            t.route_out = Some(id.to_string());
+            t.last_refusal = None;
+            return;
+        }
+        match self.try_set(now, Some(v), id) {
             Ok(()) => {
                 let t = &mut self.trains[i];
                 t.route_out = Some(id.to_string());
@@ -415,7 +496,8 @@ impl StationControl {
         self.trains[i].last_refusal = Some(key);
     }
 
-    fn try_set(&mut self, now: f64, v: TrainView, id: &str) -> Result<(), String> {
+    /// Sets a route for a train, or for the operator when `v` is `None`.
+    fn try_set(&mut self, now: f64, v: Option<TrainView>, id: &str) -> Result<(), String> {
         let lies: Vec<(String, Option<PointPosition>)> = self
             .il
             .route(id)
@@ -430,13 +512,16 @@ impl StationControl {
         self.events.push(Event {
             time_s: now,
             kind: EventKind::RouteSet,
-            train: Some(v.number),
+            train: v.map(|v| v.number),
             subject: id.to_string(),
-            detail: format!(
-                "route {id} set and locked for train {} ({})",
-                v.number,
-                v.class.label()
-            ),
+            detail: match v {
+                Some(v) => format!(
+                    "route {id} set and locked for train {} ({})",
+                    v.number,
+                    v.class.label()
+                ),
+                None => format!("route {id} set and locked by operator request"),
+            },
         });
         for (p, old) in lies {
             let new = self.il.point(&p);
@@ -444,7 +529,7 @@ impl StationControl {
                 self.events.push(Event {
                     time_s: now,
                     kind: EventKind::PointsMoved,
-                    train: Some(v.number),
+                    train: v.map(|v| v.number),
                     subject: p.clone(),
                     detail: format!(
                         "points {p} moved to {} for route {id}",
@@ -454,6 +539,159 @@ impl StationControl {
             }
         }
         Ok(())
+    }
+
+    /// Index of the train a set route belongs to, if any.
+    pub fn holder_of(&self, id: &str) -> Option<usize> {
+        self.trains
+            .iter()
+            .position(|t| t.route_in.as_deref() == Some(id) || t.route_out.as_deref() == Some(id))
+    }
+
+    /// Every route of the layout with the sections and points it needs.
+    pub fn route_infos(&self) -> Vec<RouteInfo> {
+        self.il
+            .routes()
+            .map(|r| RouteInfo {
+                id: r.id.clone(),
+                signal: r.entry_signal.clone(),
+                sections: r.sections.clone(),
+                overlap: r.overlap.clone(),
+                points: r
+                    .points
+                    .iter()
+                    .map(|(name, lie)| PointState {
+                        name: name.clone(),
+                        position: format!("{lie:?}"),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Whether train `idx` is in its booked halt on the loop line.
+    pub fn in_loop_halt(&self, idx: usize, now: f64) -> bool {
+        let t = &self.trains[idx];
+        t.line == Some(Line::Loop)
+            && t.route_out.is_none()
+            && t.halted_at_s.is_some_and(|h| now < h + LOOP_HALT_S)
+    }
+
+    /// The receiving and despatching routes train `idx` holds.
+    pub fn route_in_out(&self, idx: usize) -> (Option<&str>, Option<&str>) {
+        let t = &self.trains[idx];
+        (t.route_in.as_deref(), t.route_out.as_deref())
+    }
+
+    /// Whether the operator holds train `idx`.
+    pub fn is_held(&self, idx: usize) -> bool {
+        self.trains[idx].held
+    }
+
+    /// The starter a train on its line will be stopped at: S3 on the main
+    /// line, S4 on the loop. Before the home signal it is not yet known.
+    pub fn starter_name(&self, idx: usize) -> &'static str {
+        match self.trains[idx].line {
+            Some(Line::Loop) => "S4",
+            _ => "S3",
+        }
+    }
+
+    /// Records an operator action in the log.
+    pub fn log_operator(
+        &mut self,
+        now: f64,
+        kind: EventKind,
+        train: Option<u32>,
+        subject: &str,
+        detail: String,
+    ) {
+        self.events.push(Event {
+            time_s: now,
+            kind,
+            train,
+            subject: subject.to_string(),
+            detail,
+        });
+    }
+
+    /// The operator asks for a route. The interlocking decides; either way the
+    /// decision is logged. Returns the points that moved.
+    pub fn operator_set(&mut self, now: f64, id: &str) -> Result<Vec<String>, String> {
+        let before = self.events.len();
+        match self.try_set(now, None, id) {
+            Ok(()) => Ok(self.events[before..]
+                .iter()
+                .filter(|e| e.kind == EventKind::PointsMoved)
+                .map(|e| e.detail.clone())
+                .collect()),
+            Err(reason) => {
+                self.log_operator(
+                    now,
+                    EventKind::RouteRefused,
+                    None,
+                    id,
+                    format!("route {id} refused (operator request): {reason}"),
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    /// Cancels a set route. It may only be cancelled before its train has
+    /// passed the entry signal. Returns the train it was set for, if any; the
+    /// caller must hold that train so it is not given the route again at once.
+    pub fn operator_cancel(
+        &mut self,
+        now: f64,
+        id: &str,
+        views: &[TrainView],
+    ) -> Result<Option<usize>, String> {
+        if !self.il.is_set(id) {
+            return Err(format!("route {id} is not set"));
+        }
+        let holder = self.holder_of(id);
+        if let Some(i) = holder {
+            let signal_m = match self.il.route(id).map(|r| r.entry_signal.as_str()) {
+                Some("S1") => self.geometry.home_m,
+                _ => self.geometry.starter_m,
+            };
+            if views[i].front_m >= signal_m - 1.0 {
+                return Err(format!(
+                    "route {id} is in use: train {} has passed signal {}",
+                    views[i].number,
+                    self.il.route(id).map_or("", |r| r.entry_signal.as_str())
+                ));
+            }
+        }
+        self.il.cancel_route(id).map_err(|e| e.to_string())?;
+        for t in &mut self.trains {
+            if t.route_in.as_deref() == Some(id) {
+                t.route_in = None;
+            }
+            if t.route_out.as_deref() == Some(id) {
+                t.route_out = None;
+            }
+        }
+        let train = holder.map(|i| views[i].number);
+        self.log_operator(
+            now,
+            EventKind::RouteCancelled,
+            train,
+            id,
+            match train {
+                Some(n) => {
+                    format!("route {id} cancelled by operator, train {n} held at the signal")
+                }
+                None => format!("route {id} cancelled by operator"),
+            },
+        );
+        Ok(holder)
+    }
+
+    /// Sets or clears the operator hold on train `idx`.
+    pub fn set_held(&mut self, idx: usize, held: bool) {
+        self.trains[idx].held = held;
     }
 
     fn check_invariants(&mut self) {

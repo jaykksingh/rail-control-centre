@@ -28,11 +28,36 @@ refused, logged, and holds the train at the signal.
   and track sections holding two trains (always 0). Every train stays on a
   braking curve that ends before the next red signal.
 - **Deterministic:** same seed, same checksum.
-- **Web viewer:** control chart, step-through section view with live signal
-  aspects, a station panel (routes, points, signals and the operator log at the
-  selected moment) and a train table.
+- **Control-room app:** a full-window single-screen web app in a dark theme
+  with Indian Railways colour-light aspects. A top bar with the simulated clock,
+  play/pause, step, 1x/5x/20x/60x speed and a timeline scrubber; views for the
+  overview, the section mimic, the station panel, the control chart, the trains
+  and the operator log; a status strip with signals passed at danger, conflicts,
+  trains running, routes set and refused, and the checksum. Space plays and
+  pauses, the arrow keys step, 1 to 6 switch views.
+- **Section mimic:** the whole 30 km section as an SVG panel: track in block
+  sections that light red when occupied, platforms, four-lamp block signals
+  showing their aspect, routes and points at KSP, and train tags that glide
+  between frames. Scroll to zoom, drag to pan, with a zoomed inset of KSP.
+- **Station panel:** main and loop lines, points 101 and 102, signals S1 to S6,
+  six track circuits and the eight routes, with the train that holds each route.
+- **Live mode:** `rcc serve` runs the simulator against the clock behind a small
+  HTTP server (standard library only). The browser asks and the interlocking
+  decides: click a signal at KSP to set a route (a conflicting request is
+  refused with the reason), click a set route to cancel it, click a train to
+  hold it at its next signal, which keeps that signal at red, or release it.
+  Without the server the same app replays `sample-run.json` and the operator
+  controls are hidden.
 
-![The viewer](docs/screenshots/viewer.png)
+![The overview](docs/screenshots/overview.png)
+
+![The section mimic during playback](docs/screenshots/section-mimic.png)
+
+![Station KSP with a route set](docs/screenshots/station-ksp.png)
+
+More screenshots: [control chart](docs/screenshots/control-chart.png),
+[trains](docs/screenshots/trains.png), [operator log](docs/screenshots/log.png),
+[live operator menu](docs/screenshots/operator-menu.png).
 
 Not built yet: approach locking, flank protection, point detection,
 down-direction train movements through the station, a model checker and a
@@ -43,7 +68,7 @@ timetable solver. See [docs/ROADMAP.md](docs/ROADMAP.md).
 You need Rust (stable) and Node 22 or later.
 
 ```sh
-# 1. Tests (34 pass in a few seconds)
+# 1. Tests (56 pass in a few seconds)
 cargo test --workspace
 
 # 2. Run the section and write the replay for the viewer
@@ -55,15 +80,44 @@ cargo run -p rcc-cli -- demo --seed 42 --trains 12 --out web/public/sample-run.j
 # 3. Print the station operator log
 cargo run -p rcc-cli -- log --seed 42 --trains 12
 
-# 4. Open the viewer at http://localhost:5173
-cd web
-npm install
-npm run dev
+# 4. Build the app and run it live at http://localhost:8080
+(cd web && npm install && npm run build)
+cargo run -p rcc-cli -- serve --port 8080 --seed 42 --trains 12 --speed 10
 ```
 
-`npm run build` makes a static build in `web/dist` (`npx vite preview` serves
-it at http://localhost:4173). `web/public/sample-run.json` is already
-committed, so the viewer works before step 2.
+`rcc serve` binds to 127.0.0.1 only. `--speed` is simulated seconds per real
+second at the start; the top bar changes it while the run goes on. If you
+start it from another directory, pass `--web PATH/TO/web/dist`.
+
+**Replay only (no server).** `cd web && npm run dev` serves the app at
+http://localhost:5173, and `npm run build` then `npx vite preview` at
+http://localhost:4173. With no live server behind them the app replays
+`web/public/sample-run.json` and hides the operator controls. If `rcc serve`
+is running on port 8080, the dev server forwards `/api` to it and the same
+page switches to live mode. Links such as `#station` or `#trains` open a view.
+
+**The API,** for example with curl against the running server:
+
+```sh
+curl -s localhost:8080/api/state | head -c 300        # frame, new events, stats
+curl -s localhost:8080/api/layout | head -c 300       # section, signals, routes, timetable
+curl -s -X POST localhost:8080/api/route  -d '{"route":"S1-LOOP"}'
+# {"ok":true,"decision":"set","message":"route S1-LOOP set and locked",
+#  "points_moved":["points 101 moved to reverse for route S1-LOOP"]}
+curl -s -X POST localhost:8080/api/route  -d '{"route":"S1-MAIN"}'
+# {"ok":false,"decision":"refused","message":"track section P1 is locked by route S1-LOOP"}
+curl -s -X POST localhost:8080/api/cancel -d '{"route":"S1-LOOP"}'
+curl -s -X POST localhost:8080/api/hold    -d '{"train":12834}'   # hold at its next signal
+curl -s -X POST localhost:8080/api/release -d '{"train":12834}'
+curl -s -X POST localhost:8080/api/speed   -d '{"multiplier":20}'
+curl -s -X POST localhost:8080/api/pause   -d '{"paused":true}'
+```
+
+`/api/state?cursor=N&frames=M` returns only the log entries and replay frames
+after those counts. A request that the interlocking refuses is a normal answer
+(`"ok": false`, with the reason), and it is written to the operator log. A route
+can be cancelled only before its train passes the entry signal, and a train can
+be held only at a signal it can still stop at.
 
 Start of the operator log for seed 42 (time is the 24-hour clock; the run
 starts at 06:00):
@@ -90,9 +144,10 @@ seeds: `--seed 1` gives checksum `824d1211b7603257`, `--seed 7` gives
 
 ## Tests
 
-34 tests: aspects, braking curves, RNG and checksums (16), interlocking route
-setting and the conflict table (8), and the simulator (10). The simulator tests
-run several seeds, including busy ones, and check that:
+56 tests: aspects, braking curves, RNG and checksums (16), interlocking route
+setting and the conflict table (8), the simulator and its operator commands
+(23) and the server (9). The simulator tests run several seeds, including busy
+ones, and check that:
 
 - no two conflicting routes are ever set together, both from the operator log
   and in every replay frame;
@@ -100,17 +155,28 @@ run several seeds, including busy ones, and check that:
   section holds two trains;
 - a refused route holds a train at the signal;
 - the same seed gives the same checksum, and a lone train matches its
-  analytic run time.
+  analytic run time;
+- a live run that nobody touches reaches the same checksum as the batch run;
+- a manual request that conflicts with a route already set is refused with a
+  reason, cancelling frees it, and a cancelled route cannot be taken back once
+  its train has passed the signal;
+- a held train stops short of its signal, which stays at red, and runs on when
+  released, at a station signal and at a block signal.
+
+The server tests cover request parsing (query strings, bodies, malformed and
+oversized requests, paths that try to leave the web directory) and the JSON
+API, including a refused conflicting route.
 
 ## Layout
 
 ```
 crates/rcc-core          units, train classes, aspects, braking, RNG, checksums
 crates/rcc-interlocking  routes, locking, conflict table, sample layouts
-crates/rcc-sim           fixed-step simulator, station control, demo scenario
-crates/rcc-cli           the `rcc` command (demo, log)
-web/                     TypeScript viewer (Vite)
-docs/                    design and roadmap
+crates/rcc-sim           fixed-step simulator, station control, operator commands,
+                         live stepping, demo scenario
+crates/rcc-cli           the `rcc` command (demo, log, serve) and its HTTP server
+web/                     TypeScript control-room app (Vite, no framework)
+docs/                    design, roadmap and screenshots
 ```
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the railway model.

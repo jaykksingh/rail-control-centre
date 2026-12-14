@@ -136,6 +136,16 @@ impl Interlocking {
         self.routes.get(id)
     }
 
+    /// Every route of the layout, in order of id.
+    pub fn routes(&self) -> impl Iterator<Item = &Route> {
+        self.routes.values()
+    }
+
+    /// The route that currently locks `section`, if any.
+    pub fn section_lock(&self, section: &str) -> Option<&String> {
+        self.section_locks.get(section)
+    }
+
     pub fn is_set(&self, id: &str) -> bool {
         self.set_routes.contains(id)
     }

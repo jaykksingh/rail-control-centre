@@ -3,7 +3,7 @@
 ## What exists now
 
 - Cargo workspace (`rcc-core`, `rcc-interlocking`, `rcc-sim`, `rcc-cli`), CI
-  (format, lint, tests, demo run, web build) and 34 tests.
+  (format, lint, tests, demo run, web build) and 56 tests.
 - Four-aspect colour-light aspects, constant-deceleration braking, seeded RNG,
   FNV-1a checksums.
 - Route-setting interlocking: conflicting-route locking, overlaps, point
@@ -12,13 +12,23 @@
 - Automatic-block simulator for one running line (30 km, five train classes)
   with replay frames, driven at the station KSP by the interlocking: routes are
   set, locked, refused and released, and every event is logged.
+- Operator commands in the simulator: request a route, cancel a route, hold a
+  train at its next signal, release it. The interlocking decides; refusals are
+  logged with the reason.
 - `rcc demo` and `rcc log` commands; the operator log is also in the replay.
-- Web viewer: control chart, step-through section view, station panel, train
-  table.
+- `rcc serve`: the simulation running live at an adjustable speed behind a
+  small standard-library HTTP server, with a JSON API (state, layout, route,
+  cancel, hold, release, speed, pause) and the built web app.
+- Web app: a single-screen control-room application with an overview, a section
+  mimic (SVG panel with pan and zoom), a station panel for KSP, a control chart,
+  a train table and an operator log. It replays `sample-run.json`, or, when the
+  server is running, shows the live run and offers the operator controls.
 
 Known limits: only the up direction runs through the station, points stay
 locked until a whole route releases, there is no approach locking or flank
-protection, and the station layout is written by hand.
+protection, and the station layout is written by hand. The live server is for
+one local operator (it listens on 127.0.0.1, keeps its state in memory and has
+no log-in).
 
 ## Next phase: track graph, control tables and a first checker
 
